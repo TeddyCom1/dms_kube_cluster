@@ -40,61 +40,6 @@ provider "proxmox" {
 
 resource "talos_machine_secrets" "this" {}
 
-# ─── Control plane nodes ──────────────────────────────────────────────────────
-
-module "controlplane" {
-  source = "git::https://github.com/TeddyCom1/talos-proxmox-module.git"
-
-  node_type       = "controlplane"
-  cluster_name    = var.cluster_name
-  machine_secrets = talos_machine_secrets.this
-  talos_version   = var.talos_version
-  image_id        = proxmox_download_file.talos_image.id
-  vlan_id         = var.vlan_id
-
-  nodes = {
-    cp0 = { name = "dmz-cp-0", target_node = var.proxmox_node_name }
-  }
-
-  cores     = 2
-  memory    = 4096
-  disk_size = 20
-
-  depends_on = [proxmox_download_file.talos_image]
-}
-
-# Bootstrap the cluster on the first control plane node after configs are applied.
-resource "talos_machine_bootstrap" "this" {
-  client_configuration = talos_machine_secrets.this.client_configuration
-  node                 = module.controlplane.node_ips["cp0"]
-
-  depends_on = [module.controlplane]
-}
-
-# ─── Worker nodes ─────────────────────────────────────────────────────────────
-
-module "workers" {
-  source = "git::https://github.com/TeddyCom1/talos-proxmox-module.git"
-
-  node_type        = "worker"
-  cluster_name     = var.cluster_name
-  cluster_endpoint = "https://${module.controlplane.node_ips["cp0"]}:6443"
-  machine_secrets  = talos_machine_secrets.this
-  talos_version    = var.talos_version
-  image_id         = proxmox_download_file.talos_image.id
-  vlan_id          = var.vlan_id
-
-  nodes = {
-    w0 = { name = "dmz-worker-0", target_node = var.proxmox_node_name }
-  }
-
-  cores     = 2
-  memory    = 4096
-  disk_size = 20
-
-  depends_on = [talos_machine_bootstrap.this, proxmox_download_file.talos_image]
-}
-
 resource "proxmox_download_file" "talos_image" {
   content_type            = "iso"
   datastore_id            = "local"
@@ -105,12 +50,72 @@ resource "proxmox_download_file" "talos_image" {
   overwrite               = true
 }
 
+# ─── Control plane node ────────────────────────────────────────────────────────
+
+module "controlplane" {
+  source = "git::https://github.com/TeddyCom1/talos-proxmox-module.git"
+
+  node_type       = "controlplane"
+  cluster_name    = var.cluster_name
+  machine_secrets = talos_machine_secrets.this
+  talos_version   = var.talos_version
+  image_id        = proxmox_download_file.talos_image.id
+  vlan_id         = var.vlan_id
+  vm_name         = "dmz-cp-0"
+  target_node     = var.proxmox_node_name
+
+  cores     = 2
+  memory    = 4096
+  disk_size = 20
+}
+
+resource "talos_machine_configuration_apply" "controlplane" {
+  client_configuration        = talos_machine_secrets.this.client_configuration
+  machine_configuration_input = module.controlplane.machine_configuration
+  node                        = module.controlplane.ip
+}
+
+# Bootstrap the cluster on the control plane node after its config is applied.
+resource "talos_machine_bootstrap" "this" {
+  client_configuration = talos_machine_secrets.this.client_configuration
+  node                 = module.controlplane.ip
+
+  depends_on = [talos_machine_configuration_apply.controlplane]
+}
+
+# ─── Worker node ───────────────────────────────────────────────────────────────
+
+module "worker" {
+  source = "git::https://github.com/TeddyCom1/talos-proxmox-module.git"
+
+  node_type        = "worker"
+  cluster_name     = var.cluster_name
+  cluster_endpoint = "https://${module.controlplane.ip}:6443"
+  machine_secrets  = talos_machine_secrets.this
+  talos_version    = var.talos_version
+  image_id         = proxmox_download_file.talos_image.id
+  vlan_id          = var.vlan_id
+  vm_name          = "dmz-worker-0"
+  target_node      = var.proxmox_node_name
+
+  cores     = 2
+  memory    = 4096
+  disk_size = 20
+}
+
+resource "talos_machine_configuration_apply" "worker" {
+  client_configuration        = talos_machine_secrets.this.client_configuration
+  machine_configuration_input = module.worker.machine_configuration
+  node                        = module.worker.ip
+
+  depends_on = [talos_machine_bootstrap.this]
+}
 
 # ─── Outputs ──────────────────────────────────────────────────────────────────
 
 resource "talos_cluster_kubeconfig" "this" {
   client_configuration = talos_machine_secrets.this.client_configuration
-  node                 = module.controlplane.node_ips["cp0"]
+  node                 = module.controlplane.ip
 
   depends_on = [talos_machine_bootstrap.this]
 }
